@@ -161,6 +161,11 @@ type ConnectionDiagnostics = {
   route: "direct" | "relay" | "unknown";
 };
 
+// "declined": the callee refused, missed or could not take the call
+type CallEndReason = "hangup" | "disconnect" | "declined";
+
+type CallKind = "audio" | "video";
+
 // JSON commands to coordinate raw binary data channel
 type ControlMessage =
   | {
@@ -202,7 +207,7 @@ type ControlMessage =
     }
   | {
       kind: "call-end";
-      reason: "hangup" | "disconnect";
+      reason: CallEndReason;
     }
   // Sent before an intentional disconnect so the peer does not try to reconnect
   | {
@@ -269,6 +274,11 @@ const ICE_STALL_MS = 8000;
 const RESUME_REPLY_TIMEOUT_MS = 15000;
 const MAX_RESUME_ATTEMPTS = 5;
 const ACK_TIMEOUT_MS = 2 * 60 * 1000;
+// An incoming call nobody answers is declined after this long
+const RING_TIMEOUT_MS = 45 * 1000;
+// Longest file name accepted from a peer. Real relative paths are far shorter; the cap stops a
+// hostile name from bloating the inbox and the archive headers it ends up in.
+const MAX_TRANSFER_NAME_LENGTH = 4096;
 
 const DATA_CONNECTION_OPTIONS = {
   reliable: true,
@@ -308,7 +318,8 @@ const toTransferHeader = ({ transferId, slot, source, name, mime, size, chunkSiz
   transferId,
   slot,
   source,
-  name,
+  // The name comes from the peer: keep it a bounded string (its end holds the file name)
+  name: typeof name === "string" ? name.slice(-MAX_TRANSFER_NAME_LENGTH) : "file",
   mime,
   size,
   chunkSize,
@@ -497,22 +508,7 @@ const downloadBlobFile = (blob: Blob, fileName: string) => {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 };
 
-const fetchItemBlob = async (url: string) => {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Could not read a received file (HTTP ${response.status}).`);
-  }
-  return response.blob();
-};
-
-const inboxItemsToZipSources = (items: InboxItem[], stripPrefix = ""): ZipSource[] =>
-  items.map((item) => ({
-    name: stripPrefix && item.name.startsWith(stripPrefix) ? item.name.slice(stripPrefix.length) : item.name,
-    getBlob: () => fetchItemBlob(item.url),
-  }));
-
-const buildFolderZipBlob = (folderPath: string, items: InboxItem[]): Promise<Blob> =>
-  buildZipBlob(inboxItemsToZipSources(items, `${folderPath}/`));
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type SaveFilePicker = (options: {
   suggestedName?: string;
@@ -573,7 +569,12 @@ export default function Home() {
   const [connState, setConnState] = useState("Not connected");
   const [logs, setLogs] = useState<LogRow[]>([]);
   // Call state and local capture toggles
-  const [callType, setCallType] = useState<"audio" | "video" | null>(null);
+  const [callType, setCallType] = useState<CallKind | null>(null);
+  // Call from the connected peer waiting for the user to accept or decline
+  const [incomingCall, setIncomingCall] = useState<{ peer: string; kind: CallKind } | null>(null);
+  // Waiting for camera/microphone access before placing or answering a call
+  const [callStarting, setCallStarting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [micEnabled, setMicEnabled] = useState(true);
   const [cameraEnabled, setCameraEnabled] = useState(true);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -603,6 +604,10 @@ export default function Home() {
   const activeConnRef = useRef<DataConnection | null>(null);
   const mediaConnRef = useRef<MediaConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const incomingCallRef = useRef<{ call: MediaConnection; kind: CallKind; timer: number } | null>(null);
+  // Bumped whenever a call ends, so a setup still waiting for camera/microphone access knows it was cancelled
+  const callGenerationRef = useRef(0);
+  const callSetupRef = useRef(false);
   const micEnabledRef = useRef(true);
   const cameraEnabledRef = useRef(true);
   // Telemetries
@@ -631,6 +636,12 @@ export default function Home() {
   const completedIncomingRef = useRef<Map<string, boolean | null>>(new Map());
   // Storage of finished inbox files, discarded when the inbox is cleared
   const completedSinksRef = useRef<Map<string, ReceiveSink>>(new Map());
+  // Finished inbox files by item id. Archives read these directly: re-fetching the object URLs copies every file.
+  const completedBlobsRef = useRef<Map<string, Blob>>(new Map());
+  // Items a browser download may still be reading. Downloads read disk-backed files lazily, so
+  // clearing the inbox keeps those files instead of cutting the download short.
+  const downloadReadersRef = useRef<Set<string>>(new Set());
+  const archivingRef = useRef(false);
   // Pending replies from the peer, keyed by "resume:<id>" or "ack:<id>"
   const replyWaitersRef = useRef<
     Map<string, { resolve: (message: ControlMessage) => void; reject: (error: Error) => void }>
@@ -888,7 +899,48 @@ export default function Home() {
     }
   }, []);
 
-  const endActiveCall = useCallback((reason: "hangup" | "disconnect", notifyRemote: boolean) => {
+  // Stop ringing. With notifyCaller, tell the caller too: closing an unanswered call does not reach it.
+  const dismissIncomingCall = useCallback((notifyCaller: boolean) => {
+    const ringing = incomingCallRef.current;
+    if (!ringing) {
+      return null;
+    }
+
+    incomingCallRef.current = null;
+    window.clearTimeout(ringing.timer);
+    ringing.call.close();
+    setIncomingCall(null);
+
+    const conn = activeConnRef.current;
+    if (notifyCaller && conn?.open && conn.peer === ringing.call.peer) {
+      sendControlMessage(conn, { kind: "call-end", reason: "declined" });
+    }
+    return ringing;
+  }, [sendControlMessage]);
+
+  // Mark a call setup (waiting for camera/microphone access) as running; returns its generation
+  const beginCallSetup = useCallback(() => {
+    callSetupRef.current = true;
+    setCallStarting(true);
+    callGenerationRef.current += 1;
+    return callGenerationRef.current;
+  }, []);
+
+  // Finish a setup, unless endActiveCall already cancelled it
+  const finishCallSetup = useCallback((generation: number) => {
+    if (callGenerationRef.current === generation) {
+      callSetupRef.current = false;
+      setCallStarting(false);
+    }
+  }, []);
+
+  const endActiveCall = useCallback((reason: CallEndReason, notifyRemote: boolean) => {
+    // Cancel setups still waiting for camera/microphone access, and any call still ringing
+    callGenerationRef.current += 1;
+    callSetupRef.current = false;
+    setCallStarting(false);
+    dismissIncomingCall(false);
+
     if (notifyRemote && activeConnRef.current?.open) {
       sendControlMessage(activeConnRef.current, {
         kind: "call-end",
@@ -896,14 +948,16 @@ export default function Home() {
       });
     }
 
-    mediaConnRef.current?.close();
+    // Detach before closing, so the call's own close handler sees it is no longer the current call
+    const call = mediaConnRef.current;
     mediaConnRef.current = null;
+    call?.close();
     stopStream(localStreamRef.current);
     localStreamRef.current = null;
     setCallType(null);
     stopAudioMeter();
     clearMediaStreams();
-  }, [clearMediaStreams, sendControlMessage, stopAudioMeter, stopStream]);
+  }, [clearMediaStreams, dismissIncomingCall, sendControlMessage, stopAudioMeter, stopStream]);
 
   const patchInboxItem = useCallback((id: string, patch: Partial<InboxItem>) => {
     const patches = uiPendingRef.current.inboxPatches;
@@ -1115,6 +1169,7 @@ export default function Home() {
         activeInboxTransfersRef.current.delete(transfer.id);
         completedIncomingRef.current.set(transfer.id, verified);
         completedSinksRef.current.set(transfer.id, transfer.sink);
+        completedBlobsRef.current.set(transfer.id, blob);
 
         patchInboxItem(transfer.id, {
           url,
@@ -1208,11 +1263,28 @@ export default function Home() {
     return null;
   }, []);
 
+  // Archive entries that read the stored Blobs directly
+  const toZipSources = useCallback(
+    (items: InboxItem[], stripPrefix = ""): ZipSource[] =>
+      items.map((item) => ({
+        name: stripPrefix && item.name.startsWith(stripPrefix) ? item.name.slice(stripPrefix.length) : item.name,
+        getBlob: async () => {
+          const blob = completedBlobsRef.current.get(item.id);
+          if (!blob) {
+            throw new Error(`${item.name} is no longer in the inbox.`);
+          }
+          return blob;
+        },
+      })),
+    []
+  );
+
   const downloadInboxFile = useCallback((item: InboxItem) => {
     if (!item.complete || !item.url) {
       return;
     }
 
+    downloadReadersRef.current.add(item.id);
     triggerBrowserDownload(item.url, item.name.split("/").pop() ?? item.name);
   }, []);
 
@@ -1234,7 +1306,8 @@ export default function Home() {
       }).showDirectoryPicker;
 
       if (!picker) {
-        const zipBlob = await buildFolderZipBlob(folderPath, folderItems);
+        const zipBlob = await buildZipBlob(toZipSources(folderItems, `${folderPath}/`));
+        folderItems.forEach((item) => downloadReadersRef.current.add(item.id));
         downloadBlobFile(zipBlob, `${normalizePathParts(folderPath).pop() ?? folderPath}.zip`);
         pushLog(`Downloaded ${folderPath} as a zip archive with ${folderItems.length} file(s).`);
         return;
@@ -1248,17 +1321,20 @@ export default function Home() {
       rootDirectory = await rootDirectory.getDirectoryHandle(part, { create: true });
     }
 
-    for (const item of folderItems) {
-      const relativePath = item.name.slice(folderPath.length + 1);
-      const response = await fetch(item.url);
-      const blob = await response.blob();
-      await writeBlobToDirectory(rootDirectory, relativePath, blob);
+    for (const source of toZipSources(folderItems, `${folderPath}/`)) {
+      await writeBlobToDirectory(rootDirectory, source.name, await source.getBlob());
     }
 
     pushLog(`Downloaded folder ${folderPath} with ${folderItems.length} file(s).`);
-  }, [pushLog]);
+  }, [pushLog, toZipSources]);
 
   const downloadAll = useCallback(async () => {
+    // Already archiving: the button is disabled, but a second click can land before the re-render
+    // and would otherwise open a second picker
+    if (archivingRef.current) {
+      return;
+    }
+
     const downloadable = inboxItemsRef.current.filter((item) => item.complete && item.url);
 
     if (downloadable.length === 0) {
@@ -1266,64 +1342,95 @@ export default function Home() {
       return;
     }
 
-    const archiveName = "myftp-downloads.zip";
-    const sources = inboxItemsToZipSources(downloadable);
-    const total = sources.length;
-    let lastReportedQuarter = 0;
-    const reportProgress = (done: number) => {
-      const quarter = Math.floor((done / total) * 4);
-      if (total >= 20 && quarter > lastReportedQuarter && done < total) {
-        lastReportedQuarter = quarter;
-        pushLog(`Archiving... ${done}/${total} file(s).`);
-      }
-    };
+    archivingRef.current = true;
+    setArchiving(true);
+    try {
+      const archiveName = "myftp-downloads.zip";
+      const sources = toZipSources(downloadable);
+      const total = sources.length;
+      let lastReportedQuarter = 0;
+      const reportProgress = (done: number) => {
+        const quarter = Math.floor((done / total) * 4);
+        if (total >= 20 && quarter > lastReportedQuarter && done < total) {
+          lastReportedQuarter = quarter;
+          pushLog(`Archiving... ${done}/${total} file(s).`);
+        }
+      };
 
-    // Stream straight to disk when the browser allows it, so archive size is not limited by memory.
-    // The picker must be opened before any other await to keep the click's user activation.
-    const savePicker = (window as Window & { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
-    let writable: FileSystemWritableFileStream | null = null;
-    if (savePicker) {
-      try {
-        const handle = await savePicker({
-          suggestedName: archiveName,
-          types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }],
-        });
-        writable = await handle.createWritable();
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
-          pushLog("Archive download cancelled.");
+      // Stream straight to disk when the browser allows it, so archive size is not limited by memory.
+      // The picker must be opened before any other await to keep the click's user activation.
+      const savePicker = (window as Window & { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
+      let handle: FileSystemFileHandle | null = null;
+      if (savePicker) {
+        try {
+          handle = await savePicker({
+            suggestedName: archiveName,
+            types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }],
+          });
+        } catch (error) {
+          if (error instanceof DOMException && error.name === "AbortError") {
+            pushLog("Archive download cancelled.");
+            return;
+          }
+          // Only a picker that is not allowed here (e.g. in a cross-origin iframe) falls back to a
+          // download. Anything else, such as a dialog that is already open, is reported instead.
+          const unavailable = error instanceof TypeError || (error instanceof DOMException && error.name === "SecurityError");
+          if (!unavailable) {
+            pushLog(`Could not open the save dialog: ${errorMessage(error)}`, true);
+            return;
+          }
+          pushLog("The save dialog is not available here, so the archive will be downloaded instead.");
+        }
+      }
+
+      let writable: FileSystemWritableFileStream | null = null;
+      if (handle) {
+        try {
+          writable = await handle.createWritable();
+        } catch (error) {
+          // e.g. the chosen file is open in another program; never save somewhere else silently
+          pushLog(`Could not write to ${handle.name}: ${errorMessage(error)}`, true);
           return;
         }
-        // Picker unavailable in this context: fall back to an in-browser download
-        writable = null;
       }
-    }
 
-    pushLog(`Creating archive of ${total} file(s)...`);
+      pushLog(`Creating archive of ${total} file(s)...`);
 
-    try {
-      if (writable) {
-        const target = writable;
-        try {
-          await writeZip(sources, (chunk) => target.write(chunk), reportProgress);
-          await target.close();
-        } catch (error) {
-          await target.abort().catch(() => undefined);
-          throw error;
+      try {
+        if (handle && writable) {
+          const target = writable;
+          try {
+            await writeZip(sources, (chunk) => target.write(chunk), reportProgress);
+            await target.close();
+          } catch (error) {
+            await target.abort().catch(() => undefined);
+            throw error;
+          }
+          pushLog(`Saved ${handle.name} with ${total} item(s).`);
+        } else {
+          const zipBlob = await buildZipBlob(sources, reportProgress);
+          // The browser reads the received files while it writes this download
+          downloadable.forEach((item) => downloadReadersRef.current.add(item.id));
+          downloadBlobFile(zipBlob, archiveName);
+          pushLog(`Created and downloaded ${archiveName} with ${total} item(s).`);
         }
-        pushLog(`Saved ${archiveName} with ${total} item(s).`);
-      } else {
-        const zipBlob = await buildZipBlob(sources, reportProgress);
-        downloadBlobFile(zipBlob, archiveName);
-        pushLog(`Created and downloaded ${archiveName} with ${total} item(s).`);
+      } catch (error) {
+        pushLog(`Failed to create archive: ${errorMessage(error)}`, true);
       }
-    } catch (error) {
-      pushLog(`Failed to create archive: ${error instanceof Error ? error.message : "Unknown error"}`, true);
+    } finally {
+      archivingRef.current = false;
+      setArchiving(false);
     }
-  }, [pushLog]);
+  }, [pushLog, toZipSources]);
 
   // Clear inbox
   const clearInbox = useCallback(() => {
+    // The archive being written still reads these files (the button is disabled meanwhile)
+    if (archivingRef.current) {
+      pushLog("Wait for the archive to finish before clearing the inbox.", true);
+      return;
+    }
+
     const activeIds = Array.from(activeInboxTransfersRef.current.keys());
     const conn = activeConnRef.current;
 
@@ -1344,16 +1451,30 @@ export default function Home() {
         URL.revokeObjectURL(item.url);
       }
     });
-    // Free the disk space used by finished files
-    completedSinksRef.current.forEach((sink) => void sink.discard());
+    // Free the disk space used by finished files, except files a download may still be reading.
+    // Those stay until the stale-inbox cleanup of a later session (see receive-sink.ts).
+    let keptOnDisk = 0;
+    completedSinksRef.current.forEach((sink, id) => {
+      if (sink.onDisk && downloadReadersRef.current.has(id)) {
+        keptOnDisk += 1;
+      } else {
+        void sink.discard();
+      }
+    });
     completedSinksRef.current.clear();
+    completedBlobsRef.current.clear();
+    downloadReadersRef.current.clear();
     // Rows still waiting for the next UI flush belong to the inbox being cleared
     uiPendingRef.current.inboxAdds = [];
     uiPendingRef.current.inboxPatches.clear();
     incomingBatchRef.current = null;
     setIncomingBatch(null);
     setInboxItems([]);
-    pushLog("Cleared received inbox.");
+    pushLog(
+      keptOnDisk > 0
+        ? `Cleared received inbox. Kept the stored data of ${keptOnDisk} downloaded file(s) so downloads still in progress can finish.`
+        : "Cleared received inbox."
+    );
   }, [pushLog, sendControlMessage]);
 
   // Fail every incoming file that is still waiting for data (the sender is gone)
@@ -1611,8 +1732,15 @@ export default function Home() {
           }
 
           if (control.kind === "call-end") {
+            const ringing = incomingCallRef.current;
             endActiveCall(control.reason, false);
-            pushLog("Call ended by remote peer.");
+            pushLog(
+              ringing
+                ? `Missed ${ringing.kind} call from ${ringing.call.peer}.`
+                : control.reason === "declined"
+                  ? "The peer declined or missed the call."
+                  : "Call ended by remote peer."
+            );
             return;
           }
 
@@ -1835,32 +1963,37 @@ export default function Home() {
         }, 3000);
       });
 
-      peer.on("call", async (call) => {
-        // The caller tags the call with its kind; answer with the camera only for video calls
-        const incomingKind: "audio" | "video" =
-          (call.metadata as { kind?: string } | undefined)?.kind === "video" ? "video" : "audio";
-        pushLog(`Incoming ${incomingKind} call from ${call.peer}`);
-        try {
-          if (!localStreamRef.current) {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: incomingKind === "video" });
-            setLocalStream(stream);
-          }
+      // Calls ring until the user accepts: nothing is captured or sent before that
+      peer.on("call", (call) => {
+        // Older builds and other PeerJS clients send no metadata, and they always place video calls
+        const kind: CallKind = (call.metadata as { kind?: unknown } | undefined)?.kind === "audio" ? "audio" : "video";
+        const conn = activeConnRef.current;
 
-          call.answer(localStreamRef.current ?? undefined);
-          call.on("stream", (remoteStream) => {
-            setRemoteStream(remoteStream);
-            setCallType(remoteStream.getVideoTracks().length > 0 ? "video" : "audio");
-            pushLog(`Call stream received from ${call.peer}`);
-          });
-          call.on("close", () => {
-            endActiveCall("hangup", false);
-            pushLog("Incoming call closed.");
-          });
-          call.on("error", (err) => pushLog(`Incoming call error: ${err.message || err}`, true));
-          mediaConnRef.current = call;
-        } catch (err) {
-          pushLog(`Could not answer call: ${String(err)}`, true);
+        // Anyone who knows this ID can dial it; only the peer this page is connected to may ring
+        if (!conn?.open || conn.peer !== call.peer) {
+          call.close();
+          pushLog(`Rejected a ${kind} call from ${call.peer}: only the connected peer can call you.`, true);
+          return;
         }
+
+        if (mediaConnRef.current || callSetupRef.current) {
+          call.close();
+          sendControlMessage(conn, { kind: "call-end", reason: "declined" });
+          pushLog(`Declined a ${kind} call from ${call.peer}: another call is already in progress.`, true);
+          return;
+        }
+
+        // A newer call from the same peer replaces one that is still ringing
+        dismissIncomingCall(false);
+        const timer = window.setTimeout(() => {
+          if (incomingCallRef.current?.call === call) {
+            dismissIncomingCall(true);
+            pushLog(`Missed ${kind} call from ${call.peer}.`);
+          }
+        }, RING_TIMEOUT_MS);
+        incomingCallRef.current = { call, kind, timer };
+        setIncomingCall({ peer: call.peer, kind });
+        pushLog(`Incoming ${kind} call from ${call.peer}.`);
       });
 
       peer.on("error", (err) => {
@@ -1892,7 +2025,7 @@ export default function Home() {
     };
 
     connectWithId();
-  }, [abortSession, cancelConnectAttempt, endActiveCall, host, path, port, pushLog, secure, setLocalStream, setRemoteStream, stopReconnectLoop]);
+  }, [abortSession, cancelConnectAttempt, dismissIncomingCall, endActiveCall, host, path, port, pushLog, secure, sendControlMessage, stopReconnectLoop]);
 
   // Apply the cloud or local defaults when the mode changes
   const applyModeDefaults = useCallback(
@@ -2298,46 +2431,174 @@ export default function Home() {
 
   // Start media call
   const startCall = useCallback(
-    async (kind: "audio" | "video") => {
+    async (kind: CallKind) => {
       if (!requireConnection()) {
         return;
       }
-      if (!peerRef.current || !activeConnRef.current) {
+      const conn = activeConnRef.current;
+      if (!peerRef.current || !conn) {
         pushLog("Peer connection is not ready.", true);
         return;
       }
+      if (mediaConnRef.current || incomingCallRef.current || callSetupRef.current) {
+        pushLog("A call is already in progress.", true);
+        return;
+      }
 
+      const targetPeer = conn.peer;
       const constraints =
         kind === "video" ? { audio: true, video: true } : { audio: true, video: false };
+      const generation = beginCallSetup();
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (err) {
+        finishCallSetup(generation);
+        pushLog(`Could not start ${kind} call: ${String(err)}`, true);
+        return;
+      }
+
+      // The permission prompt can stay open for a long time: the call may have been cancelled, the
+      // link may have dropped, or the peer may have been reset in the meantime
+      const peer = peerRef.current;
+      const liveConn = activeConnRef.current;
+      if (generation !== callGenerationRef.current || !peer || peer.destroyed || !liveConn?.open || liveConn.peer !== targetPeer) {
+        stopStream(stream);
+        finishCallSetup(generation);
+        pushLog(`The ${kind} call was cancelled before it started.`, true);
+        return;
+      }
+      if (peer.disconnected) {
+        stopStream(stream);
+        finishCallSetup(generation);
+        pushLog("Cannot start a call while the peer server is unreachable. Try again in a moment.", true);
+        return;
+      }
+      finishCallSetup(generation);
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
         setLocalStream(stream);
-
-        if (mediaConnRef.current) {
-          mediaConnRef.current.close();
+        // PeerJS returns undefined instead of throwing when it cannot place the call
+        const call = peer.call(targetPeer, stream, { metadata: { kind } }) as MediaConnection | undefined;
+        if (!call) {
+          throw new Error("the call could not be placed");
         }
-
-        const call = peerRef.current.call(activeConnRef.current.peer, stream, { metadata: { kind } });
         mediaConnRef.current = call;
         setCallType(kind);
 
         call.on("stream", (remoteStream) => {
+          if (mediaConnRef.current !== call) return;
           setRemoteStream(remoteStream);
           pushLog(`${kind === "video" ? "Video" : "Audio"} call connected.`);
         });
         call.on("close", () => {
+          if (mediaConnRef.current !== call) return;
           endActiveCall("hangup", false);
           pushLog("Call closed.");
         });
         call.on("error", (err) => pushLog(`Call error: ${err.message || err}`, true));
-        pushLog(`Starting ${kind} call to ${activeConnRef.current.peer}`);
+        pushLog(`Starting ${kind} call to ${targetPeer}`);
       } catch (err) {
-        pushLog(`Could not start ${kind} call: ${String(err)}`, true);
+        // Release the camera and microphone again
+        endActiveCall("hangup", false);
+        pushLog(`Could not start ${kind} call: ${errorMessage(err)}`, true);
       }
     },
-    [endActiveCall, pushLog, requireConnection, setLocalStream, setRemoteStream]
+    [beginCallSetup, endActiveCall, finishCallSetup, pushLog, requireConnection, setLocalStream, setRemoteStream, stopStream]
   );
+
+  // Answer the ringing call; audioOnly keeps the camera off even for a video call
+  const acceptIncomingCall = useCallback(
+    async (audioOnly = false) => {
+      const ringing = incomingCallRef.current;
+      if (!ringing) {
+        return;
+      }
+      incomingCallRef.current = null;
+      window.clearTimeout(ringing.timer);
+      setIncomingCall(null);
+
+      const { call, kind } = ringing;
+      const wantVideo = kind === "video" && !audioOnly;
+      const generation = beginCallSetup();
+
+      let stream: MediaStream | null = null;
+      let failure: unknown = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
+      } catch (err) {
+        failure = err;
+        // No usable camera (missing, busy or blocked): still take the call with the microphone
+        if (wantVideo && generation === callGenerationRef.current) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            pushLog(`Camera unavailable (${errorMessage(err)}), answering with audio only.`, true);
+          } catch (retryErr) {
+            failure = retryErr;
+          }
+        }
+      }
+
+      // The caller hung up or the link dropped while the permission prompt was open
+      if (generation !== callGenerationRef.current) {
+        stopStream(stream);
+        call.close();
+        return;
+      }
+      finishCallSetup(generation);
+
+      const conn = activeConnRef.current;
+      if (!stream) {
+        // Tell the caller, which would otherwise wait for an answer that never comes
+        call.close();
+        if (conn?.open && conn.peer === call.peer) {
+          sendControlMessage(conn, { kind: "call-end", reason: "declined" });
+        }
+        pushLog(`Could not answer the call: ${errorMessage(failure)}`, true);
+        return;
+      }
+      if (!conn?.open || conn.peer !== call.peer) {
+        stopStream(stream);
+        call.close();
+        pushLog("The call was cancelled: the caller is no longer connected.", true);
+        return;
+      }
+
+      try {
+        setLocalStream(stream);
+        call.answer(stream);
+        mediaConnRef.current = call;
+        // Based on what this side sends, so the camera button only shows when there is a camera
+        setCallType(stream.getVideoTracks().length > 0 ? "video" : "audio");
+
+        call.on("stream", (remoteStream) => {
+          if (mediaConnRef.current !== call) return;
+          setRemoteStream(remoteStream);
+          pushLog(`Call stream received from ${call.peer}`);
+        });
+        call.on("close", () => {
+          if (mediaConnRef.current !== call) return;
+          endActiveCall("hangup", false);
+          pushLog("Incoming call closed.");
+        });
+        call.on("error", (err) => pushLog(`Incoming call error: ${err.message || err}`, true));
+        pushLog(`Answered the ${kind} call from ${call.peer}.`);
+      } catch (err) {
+        call.close();
+        endActiveCall("declined", true);
+        pushLog(`Could not answer the call: ${errorMessage(err)}`, true);
+      }
+    },
+    [beginCallSetup, endActiveCall, finishCallSetup, pushLog, sendControlMessage, setLocalStream, setRemoteStream, stopStream]
+  );
+
+  const declineIncomingCall = useCallback(() => {
+    const ringing = dismissIncomingCall(true);
+    if (ringing) {
+      pushLog(`Declined the ${ringing.kind} call from ${ringing.call.peer}.`);
+    }
+  }, [dismissIncomingCall, pushLog]);
 
   // End the active call and stop audio-video capture
   const endCall = useCallback(() => {
@@ -2363,16 +2624,16 @@ export default function Home() {
 
   // Toggle the camera track without destroying the call (still working on it)
   const toggleCamera = useCallback(() => {
-    const next = !cameraEnabled;
-    cameraEnabledRef.current = next;
-    setCameraEnabled(next);
-
+    // Check first, so a call without a camera does not leave the camera "off" for the next call
     const videoTracks = localStreamRef.current?.getVideoTracks() ?? [];
     if (videoTracks.length === 0) {
       pushLog("No camera track available in current call.", true);
       return;
     }
 
+    const next = !cameraEnabled;
+    cameraEnabledRef.current = next;
+    setCameraEnabled(next);
     videoTracks.forEach((track) => {
       track.enabled = next;
     });
@@ -2743,6 +3004,9 @@ export default function Home() {
 
     return () => {
       window.clearTimeout(peerInitTimer);
+      if (incomingCallRef.current) {
+        window.clearTimeout(incomingCallRef.current.timer);
+      }
       stopStream(localStreamRef.current);
       mediaConnRef.current?.close();
       activeConnRef.current?.close();
@@ -2988,10 +3252,18 @@ export default function Home() {
         )}
       </div>
       <div className="flex gap-2 border-t border-slate-800 p-4">
-        <Button variant="default" size="sm" className="flex-1" onClick={downloadAll} disabled={readyCount === 0}>
-          <Download className="size-4" /> Save all
+        <Button variant="default" size="sm" className="flex-1" onClick={downloadAll} disabled={readyCount === 0 || archiving}>
+          {archiving ? <LoaderCircle className="size-4 animate-spin" /> : <Download className="size-4" />}
+          {archiving ? "Saving…" : "Save all"}
         </Button>
-        <Button variant="outline" size="sm" onClick={clearInbox} disabled={inboxItems.length === 0} aria-label="Clear received">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={clearInbox}
+          disabled={inboxItems.length === 0 || archiving}
+          aria-label="Clear received"
+          title={archiving ? "Wait for the archive to finish" : undefined}
+        >
           <Trash2 className="size-4" />
         </Button>
       </div>
@@ -3125,7 +3397,9 @@ export default function Home() {
             </TabsTrigger>
             <TabsTrigger value="call" className="gap-1.5 text-xs">
               <Phone className="size-4" /><span className="hidden sm:inline">Call</span>
-              {callType && <span className="size-1.5 animate-pulse rounded-full bg-emerald-400" />}
+              {(callType || incomingCall) && (
+                <span className={`size-1.5 animate-pulse rounded-full ${incomingCall ? "bg-amber-400" : "bg-emerald-400"}`} />
+              )}
             </TabsTrigger>
             <TabsTrigger value="diag" className="gap-1.5 text-xs">
               <ScrollText className="size-4" /><span className="hidden sm:inline">Logs</span>
@@ -3397,15 +3671,16 @@ export default function Home() {
                   </>
                 ) : (
                   <>
-                    <Button variant="default" onClick={() => startCall("audio")} disabled={!isConnected}>
+                    <Button variant="default" onClick={() => startCall("audio")} disabled={!isConnected || callStarting || Boolean(incomingCall)}>
                       <Phone className="size-4" /> Voice call
                     </Button>
-                    <Button variant="default" onClick={() => startCall("video")} disabled={!isConnected}>
+                    <Button variant="default" onClick={() => startCall("video")} disabled={!isConnected || callStarting || Boolean(incomingCall)}>
                       <Video className="size-4" /> Video call
                     </Button>
                   </>
                 )}
               </div>
+              {callStarting && <p className="text-center text-xs text-slate-400">Waiting for camera and microphone access…</p>}
               {!isConnected && <p className="text-center text-xs text-slate-500">Connect to a peer to start a call.</p>}
             </div>
           </TabsContent>
@@ -3594,6 +3869,49 @@ export default function Home() {
           </div>
         </SheetContent>
       </Sheet>
+
+      {incomingCall && (
+        // Shown over every tab; not auto-focused, so typing elsewhere cannot answer by accident
+        <div
+          role="alertdialog"
+          aria-labelledby="incoming-call-title"
+          aria-describedby="incoming-call-peer"
+          className="fixed inset-x-4 bottom-20 z-40 mx-auto max-w-sm rounded-2xl border border-slate-700 bg-[#0a0f1f]/95 p-4 shadow-2xl backdrop-blur lg:bottom-6"
+        >
+          <p id="incoming-call-title" className="text-sm font-semibold">
+            Incoming {incomingCall.kind === "video" ? "video" : "voice"} call
+          </p>
+          <p id="incoming-call-peer" className="mt-0.5 truncate font-mono text-xs text-slate-400">{incomingCall.peer}</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button
+              variant="default"
+              size="sm"
+              className="flex-1"
+              onClick={() => {
+                changeTab("call");
+                void acceptIncomingCall();
+              }}
+            >
+              {incomingCall.kind === "video" ? <Video className="size-4" /> : <Phone className="size-4" />} Accept
+            </Button>
+            {incomingCall.kind === "video" && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  changeTab("call");
+                  void acceptIncomingCall(true);
+                }}
+              >
+                <Mic className="size-4" /> Audio only
+              </Button>
+            )}
+            <Button variant="destructive" size="sm" onClick={declineIncomingCall}>
+              <PhoneOff className="size-4" /> Decline
+            </Button>
+          </div>
+        </div>
+      )}
 
       {qrOpen && (
         <div

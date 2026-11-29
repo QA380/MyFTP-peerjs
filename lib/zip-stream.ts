@@ -12,6 +12,10 @@ export type ZipSource = {
 
 const MAX_32 = 0xffffffff;
 const MAX_16 = 0xffff;
+// Longest file or folder name common file systems accept (ext4/APFS: 255 bytes, NTFS: 255 UTF-16 units)
+const MAX_SEGMENT_BYTES = 255;
+// Longest entry path (Linux PATH_MAX). Also keeps every header far below its 16-bit length fields.
+const MAX_PATH_BYTES = 4096;
 
 let crcTable: Uint32Array | null = null;
 const getCrcTable = () => {
@@ -27,16 +31,23 @@ const getCrcTable = () => {
   return crcTable;
 };
 
-const crc32OfBlob = async (blob: Blob): Promise<number> => {
+const updateCrc = (crc: number, bytes: Uint8Array) => {
   const table = getCrcTable();
+  for (let i = 0; i < bytes.length; i++) {
+    crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return crc;
+};
+
+const crc32OfBytes = (bytes: Uint8Array) => (updateCrc(0xffffffff, bytes) ^ 0xffffffff) >>> 0;
+
+const crc32OfBlob = async (blob: Blob): Promise<number> => {
   let crc = 0xffffffff;
   const reader = blob.stream().getReader();
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    for (let i = 0; i < value.length; i++) {
-      crc = table[(crc ^ value[i]) & 0xff] ^ (crc >>> 8);
-    }
+    crc = updateCrc(crc, value);
   }
   return (crc ^ 0xffffffff) >>> 0;
 };
@@ -55,34 +66,156 @@ const writeU64 = (view: DataView, offset: number, value: number) => {
 };
 
 const encoder = new TextEncoder();
+const byteLength = (text: string) => encoder.encode(text).length;
 
-// Turn item names into safe, unique archive paths that keep their folder structure
-export const normalizeZipPath = (rawName: string, used: Set<string>) => {
-  const parts = rawName
+// Characters Windows forbids in names (Explorer silently skips such entries), plus control characters
+const ILLEGAL_NAME_CHARS = /[<>:"|?*\p{Cc}]/gu;
+// Device names Windows cannot use as a file or folder name, with or without an extension
+const RESERVED_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\.|$)/i;
+
+// Cut text to at most maxBytes of UTF-8 without splitting a character
+const truncateUtf8 = (text: string, maxBytes: number) => {
+  let bytes = 0;
+  let end = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    const size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += char.length;
+  }
+  return text.slice(0, end);
+};
+
+// "photo.jpg" -> ["photo", ".jpg"]; a leading dot (".env") is part of the name, not an extension
+const splitExtension = (name: string): [string, string] => {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+};
+
+// stem + suffix + ext, shortening the stem so the result fits in MAX_SEGMENT_BYTES
+const fitSegment = (stem: string, ext: string, suffix = "") => {
+  const full = stem + suffix + ext;
+  if (byteLength(full) <= MAX_SEGMENT_BYTES) return full;
+  // An "extension" this long is really part of the name
+  if (byteLength(suffix + ext) > MAX_SEGMENT_BYTES / 2) {
+    const cut = truncateUtf8(stem + ext, MAX_SEGMENT_BYTES - byteLength(suffix)).replace(/[. ]+$/, "");
+    return (cut || "_") + suffix;
+  }
+  return truncateUtf8(stem, MAX_SEGMENT_BYTES - byteLength(suffix + ext)) + suffix + ext;
+};
+
+// One file or folder name, made creatable on Windows, macOS and Linux
+const sanitizeSegment = (segment: string) => {
+  // Windows also drops trailing dots and spaces, which would merge "a." with "a"
+  let name = segment.replace(ILLEGAL_NAME_CHARS, "_").replace(/[. ]+$/, "") || "_";
+  if (RESERVED_NAME.test(name)) name = `_${name}`;
+  const [stem, ext] = splitExtension(name);
+  return fitSegment(stem, ext);
+};
+
+// Split a received name into safe path segments, keeping its folder structure
+const toSegments = (rawName: string) => {
+  const segments = rawName
+    // Lone surrogates have no UTF-8 form, and NFC keeps "é" and "e" + U+0301 from being two names
+    .replace(/\p{Cs}/gu, "�")
+    .normalize("NFC")
     .replace(/\\/g, "/")
     .split("/")
     .map((part) => part.trim())
-    .filter((part) => part && part !== "." && part !== "..");
-  let path = parts.length > 0 ? parts.join("/") : "file";
+    .filter((part) => part && part !== "." && part !== "..")
+    .map(sanitizeSegment);
+  if (segments.length === 0) return ["file"];
 
-  if (used.has(path.toLowerCase())) {
-    const slash = path.lastIndexOf("/");
-    const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
-    const base = path.slice(slash + 1);
-    const dot = base.lastIndexOf(".");
-    const stem = dot > 0 ? base.slice(0, dot) : base;
-    const ext = dot > 0 ? base.slice(dot) : "";
-    let n = 2;
-    while (used.has(`${dir}${stem} (${n})${ext}`.toLowerCase())) n++;
-    path = `${dir}${stem} (${n})${ext}`;
+  // Longer paths cannot be extracted on most systems; keep the innermost folders
+  const sizes = segments.map(byteLength);
+  let total = sizes.reduce((sum, size) => sum + size, 0) + segments.length - 1;
+  let start = 0;
+  while (start < segments.length - 1 && total > MAX_PATH_BYTES) {
+    total -= sizes[start] + 1;
+    start += 1;
   }
+  return segments.slice(start);
+};
 
-  used.add(path.toLowerCase());
-  return path;
+// Case-insensitive file systems (Windows, macOS) treat these as the same path
+const pathKey = (path: string) => path.toLowerCase();
+
+/**
+ * Returns a function that turns item names into safe, unique archive paths. A name that would
+ * land on an existing file or folder once extracted gets a " (2)", " (3)", ... suffix, and a
+ * folder whose name a file already took is renamed the same way for all of its entries.
+ */
+export const createZipPathResolver = () => {
+  const files = new Set<string>();
+  const folders = new Set<string>();
+  // Folder renamed because a file had its name: key of the original path -> new path
+  const renamedFolders = new Map<string, string>();
+  // Next suffix to try per clashing name, so many duplicates do not rescan from " (2)"
+  const nextSuffix = new Map<string, number>();
+
+  const isTaken = (path: string) => files.has(pathKey(path)) || folders.has(pathKey(path));
+
+  const uniquePath = (parent: string, stem: string, ext: string) => {
+    const baseKey = pathKey(parent + stem + ext);
+    let n = nextSuffix.get(baseKey) ?? 2;
+    let path = parent + fitSegment(stem, ext, ` (${n})`);
+    while (isTaken(path)) {
+      n += 1;
+      path = parent + fitSegment(stem, ext, ` (${n})`);
+    }
+    nextSuffix.set(baseKey, n + 1);
+    return path;
+  };
+
+  return (rawName: string) => {
+    const segments = toSegments(rawName);
+    const fileName = segments.pop() ?? "file";
+
+    let parent = "";
+    for (const segment of segments) {
+      const path = parent + segment;
+      const key = pathKey(path);
+      const renamed = renamedFolders.get(key);
+      if (renamed !== undefined) {
+        parent = `${renamed}/`;
+      } else if (files.has(key)) {
+        const unique = uniquePath(parent, segment, "");
+        renamedFolders.set(key, unique);
+        folders.add(pathKey(unique));
+        parent = `${unique}/`;
+      } else {
+        folders.add(key);
+        parent = `${path}/`;
+      }
+    }
+
+    let path = parent + fileName;
+    if (isTaken(path)) {
+      const [stem, ext] = splitExtension(fileName);
+      path = uniquePath(parent, stem, ext);
+    }
+    files.add(pathKey(path));
+    return path;
+  };
+};
+
+// Info-ZIP Unicode Path extra field (0x7075). Info-ZIP UnZip only honours the UTF-8 flag on
+// entries that carry an extra field; without one it decodes the name with a DOS code page.
+const unicodePathField = (nameBytes: Uint8Array) => {
+  const field = new Uint8Array(9 + nameBytes.length);
+  const view = new DataView(field.buffer);
+  view.setUint16(0, 0x7075, true);
+  view.setUint16(2, 5 + nameBytes.length, true);
+  view.setUint8(4, 1); // version
+  view.setUint32(5, crc32OfBytes(nameBytes), true); // CRC of the header's own name field
+  field.set(nameBytes, 9);
+  return field;
 };
 
 type CentralRecord = {
   nameBytes: Uint8Array;
+  unicodeField: Uint8Array | null;
   crc: number;
   size: number;
   offset: number;
@@ -96,20 +229,24 @@ export const writeZip = async (
   write: (chunk: ZipChunk) => Promise<void> | void,
   onProgress?: (done: number, total: number) => void
 ) => {
-  const used = new Set<string>();
+  // Paths are capped at MAX_PATH_BYTES (plus short " (n)" suffixes), so the name and extra
+  // fields below stay far within their 16-bit length fields
+  const resolvePath = createZipPathResolver();
   const records: CentralRecord[] = [];
   let offset = 0;
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const blob = await entry.getBlob();
-    const nameBytes = encoder.encode(normalizeZipPath(entry.name, used));
+    const nameBytes = encoder.encode(resolvePath(entry.name));
+    const unicodeField = nameBytes.every((byte) => byte < 0x80) ? null : unicodePathField(nameBytes);
     const size = blob.size;
     const crc = await crc32OfBlob(blob);
     const { time, date } = toDosDateTime(entry.lastModified ?? new Date());
     const zip64 = size >= MAX_32;
+    const extraLength = (zip64 ? 20 : 0) + (unicodeField?.length ?? 0);
 
-    const header = new Uint8Array(30 + nameBytes.length + (zip64 ? 20 : 0));
+    const header = new Uint8Array(30 + nameBytes.length + extraLength);
     const view = new DataView(header.buffer);
     view.setUint32(0, 0x04034b50, true);
     view.setUint16(4, zip64 ? 45 : 20, true);
@@ -121,19 +258,23 @@ export const writeZip = async (
     view.setUint32(18, zip64 ? MAX_32 : size, true);
     view.setUint32(22, zip64 ? MAX_32 : size, true);
     view.setUint16(26, nameBytes.length, true);
-    view.setUint16(28, zip64 ? 20 : 0, true);
+    view.setUint16(28, extraLength, true);
     header.set(nameBytes, 30);
+    let extra = 30 + nameBytes.length;
     if (zip64) {
-      const extra = 30 + nameBytes.length;
       view.setUint16(extra, 0x0001, true);
       view.setUint16(extra + 2, 16, true);
       writeU64(view, extra + 4, size);
       writeU64(view, extra + 12, size);
+      extra += 20;
+    }
+    if (unicodeField) {
+      header.set(unicodeField, extra);
     }
 
     await write(header);
     await write(blob);
-    records.push({ nameBytes, crc, size, offset, time, date });
+    records.push({ nameBytes, unicodeField, crc, size, offset, time, date });
     offset += header.length + size;
     onProgress?.(i + 1, entries.length);
   }
@@ -142,14 +283,14 @@ export const writeZip = async (
   for (const record of records) {
     const sizeOverflow = record.size >= MAX_32;
     const offsetOverflow = record.offset >= MAX_32;
-    const extraLen = sizeOverflow || offsetOverflow ? 4 + (sizeOverflow ? 16 : 0) + (offsetOverflow ? 8 : 0) : 0;
-    const needs64 = extraLen > 0;
+    const zip64Length = sizeOverflow || offsetOverflow ? 4 + (sizeOverflow ? 16 : 0) + (offsetOverflow ? 8 : 0) : 0;
+    const extraLength = zip64Length + (record.unicodeField?.length ?? 0);
 
-    const header = new Uint8Array(46 + record.nameBytes.length + extraLen);
+    const header = new Uint8Array(46 + record.nameBytes.length + extraLength);
     const view = new DataView(header.buffer);
     view.setUint32(0, 0x02014b50, true);
     view.setUint16(4, 45, true);
-    view.setUint16(6, needs64 ? 45 : 20, true);
+    view.setUint16(6, zip64Length > 0 ? 45 : 20, true);
     view.setUint16(8, 0x0800, true);
     view.setUint16(10, 0, true);
     view.setUint16(12, record.time, true);
@@ -158,13 +299,13 @@ export const writeZip = async (
     view.setUint32(20, sizeOverflow ? MAX_32 : record.size, true);
     view.setUint32(24, sizeOverflow ? MAX_32 : record.size, true);
     view.setUint16(28, record.nameBytes.length, true);
-    view.setUint16(30, extraLen, true);
+    view.setUint16(30, extraLength, true);
     view.setUint32(42, offsetOverflow ? MAX_32 : record.offset, true);
     header.set(record.nameBytes, 46);
-    if (needs64) {
-      let p = 46 + record.nameBytes.length;
+    let p = 46 + record.nameBytes.length;
+    if (zip64Length > 0) {
       view.setUint16(p, 0x0001, true);
-      view.setUint16(p + 2, extraLen - 4, true);
+      view.setUint16(p + 2, zip64Length - 4, true);
       p += 4;
       if (sizeOverflow) {
         writeU64(view, p, record.size);
@@ -173,7 +314,11 @@ export const writeZip = async (
       }
       if (offsetOverflow) {
         writeU64(view, p, record.offset);
+        p += 8;
       }
+    }
+    if (record.unicodeField) {
+      header.set(record.unicodeField, p);
     }
 
     await write(header);
